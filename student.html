@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TEE7144 Live Quiz - Student</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="container"><div class="card" id="app"></div></div>
+
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script src="firebase-config.js"></script>
+<script src="questions.js"></script>
+<script>
+firebase.initializeApp(firebaseConfig);
+const db = firebase.database();
+
+const QUIZ_ID = "TEE7144_DIAGNOSTIC_QUIZ";
+let student = {};
+let studentKey = "";
+let currentQuestion = -1;
+let answeredQuestions = {};
+let score = 0;
+let alertCount = 0;
+let timerInterval = null;
+let quizStarted = false;
+
+const app = document.getElementById("app");
+
+function cleanKey(x){ return String(x).trim().replace(/[.#$/[\]]/g,"_"); }
+
+function renderLogin(){
+  app.innerHTML = `
+    <h1 class="center">Diagnostic Test</h1>
+    <h2 class="center">Information Security and Audit Monitoring</h2>
+    <p class="center muted">Enter your details to join the live quiz.</p>
+    <label>PRN / Roll Number</label><input id="prn" placeholder="Enter PRN">
+    <label>Full Name</label><input id="name" placeholder="Enter full name">
+    <label>Section</label><input id="section" placeholder="Example: A / B / C">
+    <button class="btn-blue" onclick="joinQuiz()">Join Quiz</button>
+    <p class="muted">Do not refresh, change tab, copy/paste, or leave the screen during quiz. Alerts are recorded.</p>
+  `;
+}
+
+async function joinQuiz(){
+  const prn = document.getElementById("prn").value.trim();
+  const name = document.getElementById("name").value.trim();
+  const section = document.getElementById("section").value.trim();
+  if(!prn || !name || !section){ alert("Enter PRN, Name and Section."); return; }
+
+  student = {prn,name,section,score:0,totalTime:0,alerts:0,joinedAt:Date.now()};
+  studentKey = cleanKey(prn);
+  await db.ref(`${QUIZ_ID}/students/${studentKey}`).set(student);
+  quizStarted = true;
+  document.documentElement.requestFullscreen?.().catch(()=>{});
+  listenQuiz();
+  renderWaiting("Joined successfully. Waiting for teacher to start...");
+}
+
+function listenQuiz(){
+  db.ref(`${QUIZ_ID}/control`).on("value", snap=>{
+    const control = snap.val() || {};
+    if(control.status === "finished"){ renderFinal(); return; }
+    if(control.status === "leaderboard"){ renderLeaderboard("Waiting for next question..."); return; }
+    if(control.status === "question"){
+      if(control.currentQuestion !== currentQuestion){
+        currentQuestion = control.currentQuestion;
+        renderQuestion(control);
+      }
+    } else {
+      renderWaiting("Waiting for teacher...");
+    }
+  });
+}
+
+function renderWaiting(msg){
+  app.innerHTML = `<h1 class="center">Please Wait</h1><p class="center">${msg}</p>
+  <p class="center"><span class="badge">Score: ${score}</span><span class="badge">Alerts: ${alertCount}</span></p>`;
+}
+
+function renderQuestion(control){
+  const qIndex = control.currentQuestion;
+  const item = QUESTIONS[qIndex];
+  const endTime = control.endTime;
+  const already = answeredQuestions[qIndex];
+
+  app.innerHTML = `
+    <div class="center">
+      <span class="badge">Question ${qIndex+1}/${QUESTIONS.length}</span>
+      <span class="badge">Score: ${score}</span>
+      <span class="badge">Alerts: ${alertCount}</span>
+    </div>
+    <div class="timer" id="timer">20</div>
+    <div class="question">${item.q}</div>
+    <div id="options">
+      ${item.options.map((op,i)=>`<button class="option" onclick="submitAnswer(${i})">${String.fromCharCode(65+i)}) ${op}</button>`).join("")}
+    </div>
+    <div id="feedback"></div>
+  `;
+
+  if(already){
+    lockOptions(already.selected, already.correct, true);
+    return;
+  }
+
+  clearInterval(timerInterval);
+  timerInterval = setInterval(()=>{
+    let left = Math.max(0, Math.ceil((endTime - Date.now())/1000));
+    const t = document.getElementById("timer");
+    if(t) t.textContent = left;
+    if(left <= 0){
+      clearInterval(timerInterval);
+      if(!answeredQuestions[qIndex]) submitAnswer(-1);
+    }
+  },200);
+}
+
+async function submitAnswer(selected){
+  if(answeredQuestions[currentQuestion]) return;
+
+  const item = QUESTIONS[currentQuestion];
+  const correct = selected === item.ans;
+  const controlSnap = await db.ref(`${QUIZ_ID}/control`).once("value");
+  const control = controlSnap.val() || {};
+  const timeTaken = Math.max(0, Math.round((Date.now() - (control.startTime || Date.now()))/1000));
+
+  answeredQuestions[currentQuestion] = {selected,correct,timeTaken};
+  if(correct) score++;
+
+  await db.ref(`${QUIZ_ID}/answers/${currentQuestion}/${studentKey}`).set({
+    prn:student.prn,name:student.name,section:student.section,
+    questionNo:currentQuestion+1,
+    selected:selected===-1?"TIME_UP":item.options[selected],
+    selectedIndex:selected,
+    correctAnswer:item.options[item.ans],
+    correct:correct,
+    timeTaken:timeTaken,
+    submittedAt:Date.now(),
+    scoreAfter:score,
+    alerts:alertCount
+  });
+
+  await db.ref(`${QUIZ_ID}/students/${studentKey}`).update({
+    score:score,
+    totalTime:firebase.database.ServerValue.increment(timeTaken),
+    alerts:alertCount,
+    lastUpdated:Date.now()
+  });
+
+  lockOptions(selected, correct, false);
+}
+
+function lockOptions(selected, correct, old){
+  clearInterval(timerInterval);
+  const item = QUESTIONS[currentQuestion];
+  document.querySelectorAll(".option").forEach((btn,i)=>{
+    btn.disabled=true;
+    if(i===item.ans) btn.classList.add("correct");
+    if(i===selected && i!==item.ans) btn.classList.add("wrong");
+  });
+  const fb = document.getElementById("feedback");
+  if(fb){
+    fb.innerHTML = selected===-1 ? `<div class="notice">Time up. Answer locked.</div>` :
+      `<div class="${correct?'success':'notice'}">${correct?'Correct ✅':'Wrong ❌'} Answer locked.</div>`;
+  }
+}
+
+function renderLeaderboard(msg){
+  app.innerHTML = `<h1 class="center">Answer Locked</h1><p class="center">${msg}</p>
+  <p class="center"><span class="badge">Your Score: ${score}</span><span class="badge">Alerts: ${alertCount}</span></p>`;
+}
+
+function renderFinal(){
+  db.ref(`${QUIZ_ID}/students`).once("value").then(snap=>{
+    const rows = Object.values(snap.val() || {}).sort((a,b)=>(b.score||0)-(a.score||0) || (a.totalTime||9999)-(b.totalTime||9999));
+    const rank = rows.findIndex(r=>r.prn===student.prn)+1;
+    app.innerHTML = `
+      <h1 class="center">Quiz Completed ✅</h1>
+      <p class="center bigscore">${score} / ${QUESTIONS.length}</p>
+      <p class="center"><span class="badge">Your Rank: ${rank || "-"}</span><span class="badge">Alerts: ${alertCount}</span></p>
+      <h3>Top 5</h3>
+      <table><tr><th>Rank</th><th>Name</th><th>PRN</th><th>Score</th><th>Time</th><th>Alerts</th></tr>
+      ${rows.slice(0,5).map((r,i)=>`<tr><td>${i+1}</td><td>${r.name}</td><td>${r.prn}</td><td>${r.score||0}</td><td>${r.totalTime||0}s</td><td>${r.alerts||0}</td></tr>`).join("")}
+      </table>
+    `;
+  });
+}
+
+function recordAlert(type){
+  if(!quizStarted) return;
+  alertCount++;
+  db.ref(`${QUIZ_ID}/alerts/${studentKey}`).push({
+    prn:student.prn,name:student.name,section:student.section,
+    questionNo:currentQuestion+1,
+    type:type,time:Date.now(),alertCount:alertCount
+  });
+  db.ref(`${QUIZ_ID}/students/${studentKey}`).update({alerts:alertCount});
+}
+
+document.addEventListener("visibilitychange",()=>{if(document.hidden)recordAlert("TAB_OR_SCREEN_CHANGED")});
+window.addEventListener("blur",()=>recordAlert("WINDOW_BLUR"));
+document.addEventListener("copy",e=>{e.preventDefault();recordAlert("COPY_ATTEMPT")});
+document.addEventListener("paste",e=>{e.preventDefault();recordAlert("PASTE_ATTEMPT")});
+document.addEventListener("cut",e=>{e.preventDefault();recordAlert("CUT_ATTEMPT")});
+document.addEventListener("contextmenu",e=>{e.preventDefault();recordAlert("RIGHT_CLICK")});
+document.addEventListener("keydown",e=>{
+  if(e.key==="F12" || (e.ctrlKey && ["c","v","x","u","s","p"].includes(e.key.toLowerCase())) || (e.ctrlKey && e.shiftKey && ["i","j","c"].includes(e.key.toLowerCase()))){
+    e.preventDefault(); recordAlert("KEYBOARD_SHORTCUT");
+  }
+});
+
+renderLogin();
+</script>
+</body>
+</html>

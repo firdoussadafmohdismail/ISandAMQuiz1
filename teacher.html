@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TEE7144 Live Quiz - Teacher</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="container">
+<div class="card" id="login"></div>
+<div class="card" id="panel" style="display:none"></div>
+<div class="card" id="board" style="display:none"></div>
+</div>
+
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script src="firebase-config.js"></script>
+<script src="questions.js"></script>
+<script>
+firebase.initializeApp(firebaseConfig);
+const db = firebase.database();
+const QUIZ_ID = "TEE7144_DIAGNOSTIC_QUIZ";
+const TEACHER_PASSWORD = "12345"; // change this before publishing
+
+let current = -1;
+let status = "waiting";
+let liveTimer = null;
+
+const login = document.getElementById("login");
+const panel = document.getElementById("panel");
+const board = document.getElementById("board");
+
+function renderLogin(){
+  login.innerHTML = `
+    <h1 class="center">Teacher Control Panel</h1>
+    <p class="center muted">Information Security and Audit Monitoring Diagnostic Quiz</p>
+    <label>Teacher Password</label>
+    <input id="pass" type="password" placeholder="Enter teacher password">
+    <button class="btn-blue" onclick="teacherLogin()">Login</button>
+    <p class="muted">Default password is 12345. Change it inside teacher.html before publishing.</p>
+  `;
+}
+
+function teacherLogin(){
+  if(document.getElementById("pass").value !== TEACHER_PASSWORD){ alert("Wrong password"); return; }
+  login.style.display="none"; panel.style.display="block"; board.style.display="block";
+  listenAll();
+  renderPanel();
+}
+
+function listenAll(){
+  db.ref(`${QUIZ_ID}/students`).on("value", renderLeaderboard);
+  db.ref(`${QUIZ_ID}/control`).on("value", snap=>{
+    const c = snap.val() || {};
+    current = c.currentQuestion ?? -1;
+    status = c.status || "waiting";
+    renderPanel(c);
+  });
+}
+
+function renderPanel(control={}){
+  const q = current >=0 ? QUESTIONS[current] : null;
+  panel.innerHTML = `
+    <h1>Teacher Dashboard</h1>
+    <div>
+      <span class="badge">Status: ${status}</span>
+      <span class="badge">Current Question: ${current+1 > 0 ? current+1 : "-"}/${QUESTIONS.length}</span>
+      <span class="badge" id="timerBadge">Timer: -</span>
+    </div>
+    <hr>
+    ${q ? `<h2>Q${current+1}. ${q.q}</h2>
+    <ol type="A">${q.options.map((o,i)=>`<li>${o} ${i===q.ans?"✅":""}</li>`).join("")}</ol>` : `<h2>No question started yet.</h2>`}
+
+    <button class="btn-green" onclick="startQuiz()">Start / Reset Quiz</button>
+    <button class="btn-blue" onclick="startNextQuestion()">Start Next Question</button>
+    <button class="btn-orange" onclick="showLeaderboard()">Show Leaderboard / Lock</button>
+    <button class="btn-red" onclick="finishQuiz()">Finish Quiz</button>
+    <button onclick="exportCSV()">Export CSV</button>
+    <button class="btn-red" onclick="clearQuiz()">Clear Database</button>
+    <p class="muted">Teacher flow: Start/Reset → Start Next Question → Show Leaderboard → Start Next Question → Finish Quiz.</p>
+  `;
+  updateTimer(control);
+}
+
+function updateTimer(control){
+  clearInterval(liveTimer);
+  liveTimer = setInterval(()=>{
+    const el = document.getElementById("timerBadge");
+    if(!el || !control.endTime){ return; }
+    const left = Math.max(0, Math.ceil((control.endTime - Date.now())/1000));
+    el.textContent = "Timer: " + left + "s";
+  },200);
+}
+
+async function startQuiz(){
+  if(!confirm("This will reset all previous quiz data. Continue?")) return;
+  await db.ref(QUIZ_ID).set({
+    control:{status:"waiting",currentQuestion:-1,totalQuestions:QUESTIONS.length,createdAt:Date.now()}
+  });
+}
+
+async function startNextQuestion(){
+  const next = current + 1;
+  if(next >= QUESTIONS.length){ alert("All questions completed. Click Finish Quiz."); return; }
+  const startTime = Date.now();
+  await db.ref(`${QUIZ_ID}/control`).set({
+    status:"question",
+    currentQuestion:next,
+    startTime:startTime,
+    endTime:startTime + 20000,
+    totalQuestions:QUESTIONS.length
+  });
+}
+
+async function showLeaderboard(){
+  await db.ref(`${QUIZ_ID}/control/status`).set("leaderboard");
+}
+
+async function finishQuiz(){
+  await db.ref(`${QUIZ_ID}/control/status`).set("finished");
+}
+
+async function clearQuiz(){
+  if(confirm("Delete all students, answers and alerts?")){
+    await db.ref(QUIZ_ID).remove();
+    alert("Cleared.");
+  }
+}
+
+function renderLeaderboard(snap){
+  const students = Object.values(snap.val() || {});
+  students.sort((a,b)=>(b.score||0)-(a.score||0) || (a.totalTime||999999)-(b.totalTime||999999) || (a.alerts||0)-(b.alerts||0));
+  board.innerHTML = `
+    <h2>Live Leaderboard</h2>
+    <p><span class="badge">Joined: ${students.length}</span></p>
+    <table>
+      <tr><th>Rank</th><th>Name</th><th>PRN</th><th>Section</th><th>Score</th><th>Total Time</th><th>Alerts</th></tr>
+      ${students.map((s,i)=>`<tr>
+        <td>${i+1}</td><td>${s.name||""}</td><td>${s.prn||""}</td><td>${s.section||""}</td>
+        <td>${s.score||0}</td><td>${s.totalTime||0}s</td><td>${s.alerts||0}</td>
+      </tr>`).join("")}
+    </table>
+  `;
+}
+
+async function exportCSV(){
+  const [studentsSnap, answersSnap, alertsSnap] = await Promise.all([
+    db.ref(`${QUIZ_ID}/students`).once("value"),
+    db.ref(`${QUIZ_ID}/answers`).once("value"),
+    db.ref(`${QUIZ_ID}/alerts`).once("value")
+  ]);
+  const students = studentsSnap.val() || {};
+  let rows = [["Type","PRN","Name","Section","QuestionNo","Selected","CorrectAnswer","Correct","Score","TimeTaken","Alerts","EventTime"]];
+  const answers = answersSnap.val() || {};
+  Object.keys(answers).forEach(qno=>{
+    Object.values(answers[qno]).forEach(a=>{
+      rows.push(["ANSWER",a.prn,a.name,a.section,a.questionNo,a.selected,a.correctAnswer,a.correct,a.scoreAfter,a.timeTaken,a.alerts,new Date(a.submittedAt).toLocaleString()]);
+    });
+  });
+  const alerts = alertsSnap.val() || {};
+  Object.keys(alerts).forEach(k=>{
+    Object.values(alerts[k]).forEach(a=>{
+      rows.push(["ALERT",a.prn,a.name,a.section,a.questionNo,a.type,"","",students[k]?.score||"", "",a.alertCount,new Date(a.time).toLocaleString()]);
+    });
+  });
+  const csv = rows.map(r=>r.map(x=>`"${String(x??"").replace(/"/g,'""')}"`).join(",")).join("\n");
+  const blob = new Blob([csv],{type:"text/csv"});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href=url; a.download="TEE7144_quiz_results.csv"; a.click();
+  URL.revokeObjectURL(url);
+}
+
+renderLogin();
+</script>
+</body>
+</html>
